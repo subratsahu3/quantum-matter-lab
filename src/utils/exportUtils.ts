@@ -20,6 +20,12 @@ export function exportJSONTelemetry(filename: string, payload: unknown): void {
   triggerDownload(blob, safeName);
 }
 
+export function exportMarkdownReport(filename: string, markdown: string): void {
+  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`;
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+  triggerDownload(blob, safeName);
+}
+
 export function exportCSVTelemetry(
   filename: string,
   headers: string[],

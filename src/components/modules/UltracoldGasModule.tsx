@@ -14,12 +14,46 @@ import {
 } from '../../physics/grossPitaevskii';
 import { HiDPICanvas } from '../ui/HiDPICanvas';
 import { MetricTile, SliderControl, TransportBar } from '../ui/ControlPanel';
+import { TheoryCard } from '../ui/TheoryCard';
 import { drawLinePlot } from '../../utils/canvasPlot';
-import { exportCanvasPNG, exportCSVTelemetry, exportJSONTelemetry } from '../../utils/exportUtils';
+import {
+  exportCanvasPNG,
+  exportCSVTelemetry,
+  exportJSONTelemetry,
+  exportMarkdownReport,
+} from '../../utils/exportUtils';
+import { formatMarkdownLabReport, type NotebookRunSnapshot } from '../../utils/notebook';
 
 const MAX_ENERGY_HIST = 320;
 
-export const UltracoldGasModule: React.FC = () => {
+interface UltracoldGasModuleProps {
+  onSaveSnapshot?: (snapshot: Omit<NotebookRunSnapshot, 'id' | 'timestamp'>) => void;
+}
+
+const THEORY_EQUATIONS = [
+  {
+    label: '1D Gross-Pitaevskii Equation (GPE)',
+    formula: 'i ∂_t ψ = (-½ ∂_x² + V(x) + g|ψ|²)ψ   (ℏ = m = 1)',
+    description: 'Mean-field nonlinear Schrödinger equation solved via unitary Strang split-step Cooley-Tukey FFT.',
+  },
+  {
+    label: 'Bogoliubov Sound Speed & Healing Length',
+    formula: 'c_s = √(g n₀ / ℏm),   ξ = ℏ / √(2 m g n₀)',
+    description: 'Phonon speed of sound and characteristic length scale over which the condensate heals from a boundary or soliton notch (g > 0).',
+  },
+  {
+    label: 'Thomas-Fermi Limit & Imaginary-Time μ(k)',
+    formula: 'n_TF(x) = max(0, (μ_TF - V(x)) / g),   τ = i t',
+    description: 'Wick rotation t → -iτ projects onto the ground state; chemical potential μ(k) converges monotonically toward μ_TF at large g.',
+  },
+  {
+    label: 'Matter-Wave Interference & Solitons',
+    formula: 'Dark: ψ ∝ tanh(x/ξ) (g>0)  •  Bright: ψ ∝ sech(x/w) (g<0)',
+    description: 'Coherent double-slit release produces spatial phase gradients and Young-type density interference fringes.',
+  },
+];
+
+export const UltracoldGasModule: React.FC<UltracoldGasModuleProps> = ({ onSaveSnapshot }) => {
   const [params, setParams] = useState<GPEParams>(DEFAULT_GPE_PARAMS);
   const [isRunning, setIsRunning] = useState<boolean>(true);
   const [showThomasFermi, setShowThomasFermi] = useState<boolean>(true);
@@ -268,32 +302,62 @@ export const UltracoldGasModule: React.FC = () => {
     [history, params.mode]
   );
 
-  const drawNormHistory = useCallback(
+  const drawNormOrConvergenceHistory = useCallback(
     (ctx: CanvasRenderingContext2D, width: number, height: number) => {
-      drawLinePlot(
-        ctx,
-        width,
-        height,
-        [
+      if (params.mode === 'imaginaryTime') {
+        const series = [
           {
-            label: 'Norm ∫|ψ|²dx',
+            label: 'μ(k)',
+            color: '#fbbf24',
+            data: history.map((d) => ({ x: d.stepCount, y: d.chemicalPotential })),
+            lineWidth: 2.3,
+          },
+          {
+            label: 'Total E(k)',
+            color: '#38bdf8',
+            data: history.map((d) => ({ x: d.stepCount, y: d.totalEnergy })),
+            lineWidth: 1.8,
+          },
+        ];
+        if (thomasFermi) {
+          series.push({
+            label: 'μ_TF',
             color: '#34d399',
-            data: history.map((d) => ({ x: d.t, y: d.norm })),
-          },
-          {
-            label: 'RMS Width √⟨x²⟩',
-            color: '#fb7185',
-            data: history.map((d) => ({ x: d.t, y: d.rmsWidth })),
-          },
-        ],
-        {
-          title: 'Wavefunction Norm & Cloud RMS Width',
-          xLabel: params.mode === 'imaginaryTime' ? 'Imaginary Time τ' : 'Time t',
-          yLabel: 'Norm / Width',
+            data: history.map((d) => ({ x: d.stepCount, y: thomasFermi.muTF })),
+            lineWidth: 1.5,
+          });
         }
-      );
+        drawLinePlot(ctx, width, height, series, {
+          title: 'Imaginary-Time μ(k) Convergence vs Iteration k',
+          xLabel: 'Iteration Step k',
+          yLabel: 'Chemical Pot. μ / E',
+        });
+      } else {
+        drawLinePlot(
+          ctx,
+          width,
+          height,
+          [
+            {
+              label: 'Norm ∫|ψ|²dx',
+              color: '#34d399',
+              data: history.map((d) => ({ x: d.t, y: d.norm })),
+            },
+            {
+              label: 'RMS Width √⟨x²⟩',
+              color: '#fb7185',
+              data: history.map((d) => ({ x: d.t, y: d.rmsWidth })),
+            },
+          ],
+          {
+            title: 'Wavefunction Norm & Cloud RMS Width',
+            xLabel: 'Time t',
+            yLabel: 'Norm / Width',
+          }
+        );
+      }
     },
-    [history, params.mode]
+    [history, params.mode, thomasFermi]
   );
 
   const updateAndReset = (patch: Partial<GPEParams>): void => {
@@ -302,7 +366,9 @@ export const UltracoldGasModule: React.FC = () => {
     resetSimulation(next);
   };
 
-  const applyPreset = (preset: 'groundTF' | 'doubleWellJosephson' | 'darkSoliton' | 'brightSoliton' | 'interference'): void => {
+  const applyPreset = (
+    preset: 'groundTF' | 'doubleWellJosephson' | 'darkSoliton' | 'brightSoliton' | 'interference' | 'doubleSlit'
+  ): void => {
     if (preset === 'groundTF') {
       updateAndReset({
         mode: 'imaginaryTime',
@@ -337,6 +403,15 @@ export const UltracoldGasModule: React.FC = () => {
         trapType: 'harmonic',
         interactionG: -4.5,
         omega: 0.25,
+        dt: 0.012,
+      });
+    } else if (preset === 'doubleSlit') {
+      updateAndReset({
+        mode: 'realTime',
+        scenario: 'doubleSlit',
+        trapType: 'harmonic',
+        interactionG: 4.0,
+        omega: 0.5,
         dt: 0.012,
       });
     } else {
@@ -407,6 +482,7 @@ export const UltracoldGasModule: React.FC = () => {
                 <option value="darkSoliton">Dark Soliton (Repulsive)</option>
                 <option value="brightSoliton">Bright Soliton (Attractive)</option>
                 <option value="interference">Double-Well Matter-Wave Interference</option>
+                <option value="doubleSlit">Double-Slit Matter-Wave Diffraction</option>
               </select>
             </div>
           )}
@@ -426,8 +502,11 @@ export const UltracoldGasModule: React.FC = () => {
               <button type="button" className="preset-chip" onClick={() => applyPreset('brightSoliton')}>
                 Bright Soliton
               </button>
+              <button type="button" className="preset-chip" onClick={() => applyPreset('doubleSlit')}>
+                Double-Slit Matter Wave
+              </button>
               <button type="button" className="preset-chip" onClick={() => applyPreset('interference')}>
-                Interference Fringes
+                BEC Interference
               </button>
             </div>
           </div>
@@ -516,6 +595,34 @@ export const UltracoldGasModule: React.FC = () => {
           onToggleRun={() => setIsRunning((r) => !r)}
           onStep={() => advanceSteps(1)}
           onReset={() => resetSimulation()}
+          onSnapshot={
+            onSaveSnapshot
+              ? () =>
+                  onSaveSnapshot({
+                    moduleId: 'gpe',
+                    moduleName: 'Ultracold Quantum Gases',
+                    title:
+                      params.mode === 'imaginaryTime'
+                        ? `GPE Ground (${params.trapType}, g=${params.interactionG})`
+                        : `GPE ${params.scenario} (g=${params.interactionG})`,
+                    parameters: {
+                      mode: params.mode,
+                      trapType: params.trapType,
+                      scenario: params.scenario,
+                      interactionG: params.interactionG,
+                      omega: params.omega,
+                    },
+                    kpis: {
+                      chemicalPotential: latest.chemicalPotential,
+                      totalEnergy: latest.totalEnergy,
+                      soundSpeed: latest.soundSpeed,
+                      healingLength:
+                        latest.healingLength === Infinity ? 'Inf' : latest.healingLength,
+                      rmsWidth: latest.rmsWidth,
+                    },
+                  })
+              : undefined
+          }
           onExportCSV={() => {
             const rows: Array<Array<string | number>> = [];
             for (let i = 0; i < currentState.x.length; i++) {
@@ -540,16 +647,49 @@ export const UltracoldGasModule: React.FC = () => {
               history,
             })
           }
+          onExportMarkdown={() => {
+            const snap: NotebookRunSnapshot = {
+              id: 'current',
+              timestamp: new Date().toISOString(),
+              moduleId: 'gpe',
+              moduleName: 'Ultracold Quantum Gases',
+              title:
+                params.mode === 'imaginaryTime'
+                  ? `GPE Ground (${params.trapType})`
+                  : `GPE ${params.scenario}`,
+              parameters: { ...params },
+              kpis: {
+                chemicalPotential: latest.chemicalPotential,
+                totalEnergy: latest.totalEnergy,
+                soundSpeed: latest.soundSpeed,
+                healingLength: latest.healingLength === Infinity ? 'Inf' : latest.healingLength,
+                norm: latest.norm,
+              },
+            };
+            exportMarkdownReport('gpe-report.md', formatMarkdownLabReport([snap]));
+          }}
           onExportPNG={() => exportCanvasPNG(primaryCanvasRef.current, 'gpe-condensate.png')}
         />
 
         <div className="metrics-grid">
           <MetricTile label={params.mode === 'imaginaryTime' ? 'Imag. Time τ' : 'Time t'} value={latest.t.toFixed(2)} accent="cyan" />
-          <MetricTile label="Norm ∫|ψ|²dx" value={latest.norm.toFixed(6)} accent="emerald" />
           <MetricTile label="Chem. Pot. μ" value={latest.chemicalPotential.toFixed(4)} accent="amber" />
+          <MetricTile
+            label="Sound Speed c_s"
+            value={params.interactionG > 0 ? latest.soundSpeed.toFixed(3) : 'N/A (g≤0)'}
+            accent="emerald"
+          />
+          <MetricTile
+            label="Healing Length ξ"
+            value={
+              params.interactionG > 0 && Number.isFinite(latest.healingLength)
+                ? latest.healingLength.toFixed(3)
+                : '∞ (g≤0)'
+            }
+            accent="violet"
+          />
           <MetricTile label="Total Energy" value={latest.totalEnergy.toFixed(4)} accent="cyan" />
-          <MetricTile label="E_kin / E_int" value={`${latest.kineticEnergy.toFixed(2)} / ${latest.interactionEnergy.toFixed(2)}`} accent="violet" />
-          <MetricTile label="RMS Width" value={latest.rmsWidth.toFixed(3)} accent="rose" />
+          <MetricTile label="Norm ∫|ψ|²dx" value={latest.norm.toFixed(5)} accent="rose" />
         </div>
 
         <div className="panel-card">
@@ -588,16 +728,39 @@ export const UltracoldGasModule: React.FC = () => {
           <div className="panel-card">
             <HiDPICanvas
               height={235}
-              draw={drawNormHistory}
-              deps={[history.length, latest.t]}
-              ariaLabel="GPE norm conservation and cloud RMS width"
+              draw={drawNormOrConvergenceHistory}
+              deps={[history.length, latest.t, params.mode, thomasFermi]}
+              ariaLabel={
+                params.mode === 'imaginaryTime'
+                  ? 'Imaginary-time chemical potential convergence plot'
+                  : 'GPE norm conservation and cloud RMS width'
+              }
             />
-            <div className="legend-row">
-              <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> Norm ∫|ψ|²dx</span>
-              <span className="legend-item"><span className="legend-dot" style={{ background: '#fb7185' }} /> RMS Width</span>
-            </div>
+            {params.mode === 'imaginaryTime' ? (
+              <div className="legend-row">
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fbbf24' }} /> μ(k)</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#38bdf8' }} /> Total E(k)</span>
+                {thomasFermi && (
+                  <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> μ_TF</span>
+                )}
+              </div>
+            ) : (
+              <div className="legend-row">
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> Norm ∫|ψ|²dx</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fb7185' }} /> RMS Width</span>
+              </div>
+            )}
           </div>
         </div>
+
+        <TheoryCard
+          subtitle="Gross-Pitaevskii & Bogoliubov"
+          equations={THEORY_EQUATIONS}
+          notes={[
+            'Bogoliubov sound speed c_s = √(g n₀) and healing length ξ = 1/√(2 g n₀) are evaluated live at the condensate peak density n₀ = max|ψ|² in natural units (ℏ = m = 1).',
+            'Select "Double-Slit Matter Wave" to watch two coherent Gaussian apertures diffract and interfere in real time.',
+          ]}
+        />
       </div>
     </div>
   );

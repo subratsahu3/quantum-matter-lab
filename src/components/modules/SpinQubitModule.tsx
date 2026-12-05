@@ -4,19 +4,58 @@ import {
   buildPulseSequence,
   computeRabiChevronMap,
   computeT2Star,
+  type CpmgPulseCount,
   DEFAULT_SPIN_PARAMS,
   type PulseSegment,
+  simulateCPMGDelaySweep,
   simulatePulseSequence,
+  simulatePulseSequenceWithOUNoise,
   simulateRamseyVsHahnSweep,
   type SpinExperimentMode,
   type SpinQubitParams,
 } from '../../physics/spinQubit';
 import { HiDPICanvas } from '../ui/HiDPICanvas';
 import { MetricTile, SliderControl, TransportBar } from '../ui/ControlPanel';
+import { TheoryCard } from '../ui/TheoryCard';
 import { colorMapPlasma, drawLinePlot } from '../../utils/canvasPlot';
-import { exportCanvasPNG, exportCSVTelemetry, exportJSONTelemetry } from '../../utils/exportUtils';
+import {
+  exportCanvasPNG,
+  exportCSVTelemetry,
+  exportJSONTelemetry,
+  exportMarkdownReport,
+} from '../../utils/exportUtils';
+import { formatMarkdownLabReport, type NotebookRunSnapshot } from '../../utils/notebook';
 
-export const SpinQubitModule: React.FC = () => {
+interface SpinQubitModuleProps {
+  onSaveSnapshot?: (snapshot: Omit<NotebookRunSnapshot, 'id' | 'timestamp'>) => void;
+}
+
+const CPMG_COUNTS: CpmgPulseCount[] = [1, 2, 4, 8, 16];
+
+const THEORY_EQUATIONS = [
+  {
+    label: 'Rotating-Frame Spin Hamiltonian',
+    formula: 'H(t) = ½[Δ + δ(t)] σ_z + ½[Ω_X(t) σ_x + Ω_Y(t) σ_y]',
+    description: 'Drives Rabi nutation, Ramsey interference fringes, Hahn Echo, and CPMG refocusing pulses.',
+  },
+  {
+    label: 'Inhomogeneous Broadening T₂*',
+    formula: 'T₂* = √2 / σ_Δ,   ⟨cos(δ·τ)⟩ = exp(-(τ / T₂*)²)',
+    description: 'Quasi-static Gaussian detuning spread causes rapid free-induction dephasing in Ramsey sequences.',
+  },
+  {
+    label: 'Ornstein-Uhlenbeck Correlated Noise',
+    formula: 'dδ(t) = -(δ/τ_c)dt + σ_Δ√(2/τ_c) dW_t,   S(ω) ∝ σ_Δ² τ_c / (1 + ω²τ_c²)',
+    description: 'Finite noise correlation time τ_c limits single-pulse Hahn echo; high-frequency noise still leaks through.',
+  },
+  {
+    label: 'CPMG Filter Function & T₂ Scaling',
+    formula: 't_k = (k - ½)τ/N (π_Y pulses),   T₂^{CPMG}(N) ∝ N^{2/3} (for τ ≪ τ_c)',
+    description: 'N equidistant π_Y pulses shift the filter passband to ω ~ πN/τ, dynamically decoupling low-frequency noise.',
+  },
+];
+
+export const SpinQubitModule: React.FC<SpinQubitModuleProps> = ({ onSaveSnapshot }) => {
   const [mode, setMode] = useState<SpinExperimentMode>('hahn');
   const [params, setParams] = useState<SpinQubitParams>(DEFAULT_SPIN_PARAMS);
   const [customSegments, setCustomSegments] = useState<PulseSegment[]>(() =>
@@ -33,12 +72,20 @@ export const SpinQubitModule: React.FC = () => {
   );
 
   const trace = useMemo(
-    () => simulatePulseSequence(activeSequence, params, 36),
-    [activeSequence, params]
+    () =>
+      mode === 'cpmg'
+        ? simulatePulseSequenceWithOUNoise(activeSequence, params, 36, 48)
+        : simulatePulseSequence(activeSequence, params, 36),
+    [mode, activeSequence, params]
   );
 
   const delaySweep = useMemo(
     () => simulateRamseyVsHahnSweep(params, 10.0, 56),
+    [params]
+  );
+
+  const cpmgSweep = useMemo(
+    () => simulateCPMGDelaySweep(params, 14.0, 36, 64),
     [params]
   );
 
@@ -50,6 +97,8 @@ export const SpinQubitModule: React.FC = () => {
   const effectiveIdx = Math.min(trace.length - 1, Math.max(0, cursorIdx));
   const currentPoint = trace[effectiveIdx] ?? trace[trace.length - 1];
   const t2Star = computeT2Star(params.sigmaDetuning);
+  const activeCpmgKey = String(params.cpmgPulses ?? 8) as '1' | '2' | '4' | '8' | '16';
+  const activeCpmgT2 = cpmgSweep.t2Estimates[activeCpmgKey];
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -71,6 +120,8 @@ export const SpinQubitModule: React.FC = () => {
     (ctx: CanvasRenderingContext2D, width: number, height: number) => {
       const visible = trace.slice(0, effectiveIdx + 1);
       const maxT = trace.length > 0 ? trace[trace.length - 1].t : 1;
+      const modeTitle =
+        mode === 'cpmg' ? `CPMG-${params.cpmgPulses ?? 8} (OU τ_c=${(params.tauC ?? 3.5).toFixed(1)})` : mode.toUpperCase();
       drawLinePlot(
         ctx,
         width,
@@ -91,7 +142,7 @@ export const SpinQubitModule: React.FC = () => {
           },
         ],
         {
-          title: `Live Pulse Evolution — ${mode.toUpperCase()}`,
+          title: `Live Pulse Evolution — ${modeTitle}`,
           xLabel: 'Time t',
           yLabel: 'P_|1> / Coherence',
           xMin: 0,
@@ -101,7 +152,7 @@ export const SpinQubitModule: React.FC = () => {
         }
       );
     },
-    [trace, effectiveIdx, mode]
+    [trace, effectiveIdx, mode, params.cpmgPulses, params.tauC]
   );
 
   const drawPulseTimingDiagram = useCallback(
@@ -123,7 +174,6 @@ export const SpinQubitModule: React.FC = () => {
       const midY = m.top + plotH * 0.55;
       const scaleY = plotH * 0.36;
 
-      // Segment shading & labels
       let accT = 0;
       ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
       for (const seg of activeSequence) {
@@ -133,7 +183,7 @@ export const SpinQubitModule: React.FC = () => {
           ctx.fillStyle = 'rgba(56, 189, 248, 0.1)';
           ctx.fillRect(x0, m.top, Math.max(1, x1 - x0), plotH);
         }
-        if (x1 - x0 > 26) {
+        if (x1 - x0 > 28) {
           ctx.fillStyle = '#cbd5e1';
           ctx.textAlign = 'center';
           ctx.fillText(seg.label, 0.5 * (x0 + x1), m.top + 4);
@@ -141,7 +191,6 @@ export const SpinQubitModule: React.FC = () => {
         accT += seg.duration;
       }
 
-      // Zero baseline
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
       ctx.beginPath();
       ctx.moveTo(m.left, midY);
@@ -169,7 +218,6 @@ export const SpinQubitModule: React.FC = () => {
       plotEnvelope((p) => p.driveX, '#fbbf24');
       plotEnvelope((p) => p.driveY, '#a78bfa');
 
-      // Playback cursor
       const curX = m.left + (currentPoint.t / maxT) * plotW;
       ctx.strokeStyle = 'rgba(251, 113, 133, 0.85)';
       ctx.lineWidth = 1.5;
@@ -184,36 +232,91 @@ export const SpinQubitModule: React.FC = () => {
     [activeSequence, trace, currentPoint.t]
   );
 
-  const drawRamseyVsHahn = useCallback(
+  const drawRamseyVsHahnOrCPMG = useCallback(
     (ctx: CanvasRenderingContext2D, width: number, height: number) => {
-      drawLinePlot(
-        ctx,
-        width,
-        height,
-        [
+      if (mode === 'cpmg') {
+        drawLinePlot(
+          ctx,
+          width,
+          height,
+          [
+            {
+              label: 'N=16',
+              color: '#34d399',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.n16Coherence })),
+              lineWidth: 2.3,
+            },
+            {
+              label: 'N=8',
+              color: '#38bdf8',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.n8Coherence })),
+              lineWidth: 2.1,
+            },
+            {
+              label: 'N=4',
+              color: '#a78bfa',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.n4Coherence })),
+              lineWidth: 1.9,
+            },
+            {
+              label: 'N=2',
+              color: '#fbbf24',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.n2Coherence })),
+              lineWidth: 1.8,
+            },
+            {
+              label: 'N=1 (Hahn)',
+              color: '#fb923c',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.n1Coherence })),
+              dashed: true,
+              lineWidth: 1.8,
+            },
+            {
+              label: 'Ramsey',
+              color: '#fb7185',
+              data: cpmgSweep.points.map((d) => ({ x: d.tau, y: d.ramseyCoherence })),
+              dashed: true,
+              lineWidth: 1.5,
+            },
+          ],
           {
-            label: 'Hahn Echo P_|1>(τ)',
-            color: '#34d399',
-            data: delaySweep.map((d) => ({ x: d.tau, y: d.hahnP1 })),
-            lineWidth: 2.3,
-          },
+            title: `CPMG Coherence Extension under OU Noise (τ_c = ${(params.tauC ?? 3.5).toFixed(1)})`,
+            xLabel: 'Total Free Evolution τ',
+            yLabel: 'Coherence C(τ)',
+            yMin: 0,
+            yMax: 1.04,
+          }
+        );
+      } else {
+        drawLinePlot(
+          ctx,
+          width,
+          height,
+          [
+            {
+              label: 'Hahn Echo P_|1>(τ)',
+              color: '#34d399',
+              data: delaySweep.map((d) => ({ x: d.tau, y: d.hahnP1 })),
+              lineWidth: 2.3,
+            },
+            {
+              label: 'Ramsey P_|1>(τ)',
+              color: '#fb7185',
+              data: delaySweep.map((d) => ({ x: d.tau, y: d.ramseyP1 })),
+              lineWidth: 2.0,
+            },
+          ],
           {
-            label: 'Ramsey P_|1>(τ)',
-            color: '#fb7185',
-            data: delaySweep.map((d) => ({ x: d.tau, y: d.ramseyP1 })),
-            lineWidth: 2.0,
-          },
-        ],
-        {
-          title: 'Ramsey T₂* Decay vs Hahn Echo Revival',
-          xLabel: 'Free Evolution Delay τ',
-          yLabel: 'Final P_|1>',
-          yMin: 0,
-          yMax: 1.04,
-        }
-      );
+            title: 'Ramsey T₂* Decay vs Hahn Echo Revival',
+            xLabel: 'Free Evolution Delay τ',
+            yLabel: 'Final P_|1>',
+            yMin: 0,
+            yMax: 1.04,
+          }
+        );
+      }
     },
-    [delaySweep]
+    [mode, cpmgSweep, delaySweep, params.tauC]
   );
 
   const drawChevronMap = useCallback(
@@ -231,7 +334,6 @@ export const SpinQubitModule: React.FC = () => {
       const cellH = plotH / rows;
 
       for (let r = 0; r < rows; r++) {
-        // Higher detuning at top
         const py = m.top + (rows - 1 - r) * cellH;
         for (let c = 0; c < cols; c++) {
           const val = chevronMap.values[r * cols + c];
@@ -250,7 +352,6 @@ export const SpinQubitModule: React.FC = () => {
       ctx.textBaseline = 'top';
       ctx.fillText('2D Rabi Chevron Map P_|1>(t, Δ)', m.left, 5);
 
-      // Axis ticks
       ctx.fillStyle = '#94a3b8';
       ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'right';
@@ -265,7 +366,6 @@ export const SpinQubitModule: React.FC = () => {
       ctx.fillText(params.rabiDuration.toFixed(1), m.left + plotW, m.top + plotH + 4);
       ctx.fillText('Drive Time t', m.left + plotW / 2, m.top + plotH + 15);
 
-      // Colorbar
       const cbX = m.left + plotW + 10;
       const cbW = 12;
       for (let y = 0; y < plotH; y++) {
@@ -310,19 +410,45 @@ export const SpinQubitModule: React.FC = () => {
     setCursorIdx(Infinity);
   };
 
+  const buildSnapshot = (): Omit<NotebookRunSnapshot, 'id' | 'timestamp'> => ({
+    moduleId: 'spin',
+    moduleName: 'Spin Qubits',
+    title: mode === 'cpmg' ? `CPMG-${params.cpmgPulses ?? 8} (τ_c=${(params.tauC ?? 3.5).toFixed(1)})` : `Spin ${mode.toUpperCase()}`,
+    parameters: {
+      mode,
+      detuning: params.detuning,
+      rabiFreq: params.rabiFreq,
+      sigmaDetuning: params.sigmaDetuning,
+      t2: params.t2,
+      tau: params.tau,
+      ...(mode === 'cpmg' ? { cpmgPulses: params.cpmgPulses ?? 8, tauC: params.tauC ?? 3.5 } : {}),
+    },
+    kpis: {
+      finalP1: currentPoint.p1,
+      coherence2Rho01: 2 * currentPoint.coherence,
+      t2Star: t2Star === Infinity ? 'Inf' : t2Star,
+      ...(mode === 'cpmg'
+        ? {
+            t2Cpmg: activeCpmgT2 === Infinity ? 'Inf' : activeCpmgT2,
+            t2HahnN1: cpmgSweep.t2Estimates['1'] === Infinity ? 'Inf' : cpmgSweep.t2Estimates['1'],
+          }
+        : {}),
+    },
+  });
+
   return (
     <div className="module-layout">
       <aside className="panel-card">
         <div className="panel-heading">
           <h2>Spin Qubit Controls</h2>
-          <span className="panel-tag">ESR / NMR</span>
+          <span className="panel-tag">{mode === 'cpmg' ? `CPMG-${params.cpmgPulses ?? 8}` : 'ESR / NMR'}</span>
         </div>
 
         <div className="controls-stack">
           <div className="field-group">
             <span className="field-label">Experiment Protocol</span>
             <div className="segmented-group">
-              {(['rabi', 'ramsey', 'hahn', 'custom'] as SpinExperimentMode[]).map((m) => (
+              {(['rabi', 'ramsey', 'hahn', 'cpmg', 'custom'] as SpinExperimentMode[]).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -333,11 +459,36 @@ export const SpinQubitModule: React.FC = () => {
                     setCursorIdx(Infinity);
                   }}
                 >
-                  {m === 'hahn' ? 'Hahn Echo' : m.charAt(0).toUpperCase() + m.slice(1)}
+                  {m === 'hahn'
+                    ? 'Hahn'
+                    : m === 'cpmg'
+                    ? 'CPMG'
+                    : m.charAt(0).toUpperCase() + m.slice(1)}
                 </button>
               ))}
             </div>
           </div>
+
+          {mode === 'cpmg' && (
+            <div className="field-group">
+              <span className="field-label">CPMG π-Pulses N</span>
+              <div className="segmented-group">
+                {CPMG_COUNTS.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={`segmented-btn ${(params.cpmgPulses ?? 8) === n ? 'active' : ''}`}
+                    onClick={() => {
+                      setParams((p) => ({ ...p, cpmgPulses: n }));
+                      setCursorIdx(Infinity);
+                    }}
+                  >
+                    N={n}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <SliderControl
             label="Larmor Detuning Δ"
@@ -351,18 +502,28 @@ export const SpinQubitModule: React.FC = () => {
             label="Rabi Frequency Ω_R"
             value={params.rabiFreq}
             min={0.5}
-            max={12}
+            max={16}
             step={0.1}
             onChange={(v) => setParams((p) => ({ ...p, rabiFreq: v }))}
           />
           <SliderControl
-            label="Inhomogeneous Broadening σ_Δ"
+            label="Phase Noise Amplitude σ_Δ"
             value={params.sigmaDetuning}
             min={0}
             max={3.5}
             step={0.05}
             onChange={(v) => setParams((p) => ({ ...p, sigmaDetuning: v }))}
           />
+          {mode === 'cpmg' && (
+            <SliderControl
+              label="OU Noise Correlation τ_c"
+              value={Math.min(20, params.tauC ?? 3.5)}
+              min={0.3}
+              max={20}
+              step={0.2}
+              onChange={(v) => setParams((p) => ({ ...p, tauC: v }))}
+            />
+          )}
           <SliderControl
             label="Intrinsic T₂"
             value={Math.min(60, params.t2)}
@@ -371,12 +532,12 @@ export const SpinQubitModule: React.FC = () => {
             step={0.5}
             onChange={(v) => setParams((p) => ({ ...p, t2: v }))}
           />
-          {(mode === 'ramsey' || mode === 'hahn') && (
+          {(mode === 'ramsey' || mode === 'hahn' || mode === 'cpmg') && (
             <SliderControl
               label="Free Evolution Delay τ"
               value={params.tau}
-              min={0.1}
-              max={10}
+              min={0.2}
+              max={14}
               step={0.1}
               onChange={(v) => setParams((p) => ({ ...p, tau: v }))}
             />
@@ -480,8 +641,9 @@ export const SpinQubitModule: React.FC = () => {
           <div className="formula-box">
             T₂* = √2 / σ_Δ = {t2Star === Infinity ? '∞' : t2Star.toFixed(2)}
             <br />
-            Quasi-static noise δ ~ N(0, σ_Δ²) averaged over {params.ensembleSize} isochromats.
-            Hahn π-pulse refocuses static δ while T₂ remains irreversible.
+            {mode === 'cpmg'
+              ? `OU noise (τ_c=${(params.tauC ?? 3.5).toFixed(1)}): CPMG-${params.cpmgPulses ?? 8} extends T₂^eff to ${activeCpmgT2 === Infinity ? '∞' : activeCpmgT2.toFixed(2)}.`
+              : `Quasi-static noise δ ~ N(0, σ_Δ²) averaged over ${params.ensembleSize} isochromats.`}
           </div>
         </div>
       </aside>
@@ -506,6 +668,7 @@ export const SpinQubitModule: React.FC = () => {
             setParams(DEFAULT_SPIN_PARAMS);
             setCursorIdx(Infinity);
           }}
+          onSnapshot={onSaveSnapshot ? () => onSaveSnapshot(buildSnapshot()) : undefined}
           onExportCSV={() =>
             exportCSVTelemetry(
               `spin-qubit-${mode}.csv`,
@@ -531,8 +694,18 @@ export const SpinQubitModule: React.FC = () => {
               activeSequence,
               trace,
               delaySweep,
+              cpmgSweep,
             })
           }
+          onExportMarkdown={() => {
+            const snap = buildSnapshot();
+            exportMarkdownReport(
+              `spin-qubit-${mode}-report.md`,
+              formatMarkdownLabReport([
+                { ...snap, id: 'current', timestamp: new Date().toISOString() },
+              ])
+            );
+          }}
           onExportPNG={() => exportCanvasPNG(primaryCanvasRef.current, `spin-qubit-${mode}.png`)}
         />
 
@@ -541,8 +714,28 @@ export const SpinQubitModule: React.FC = () => {
           <MetricTile label="Excited P_|1>" value={currentPoint.p1.toFixed(4)} accent="rose" />
           <MetricTile label="Coherence 2|ρ₀₁|" value={(2 * currentPoint.coherence).toFixed(4)} accent="emerald" />
           <MetricTile label="Inhomog. T₂*" value={t2Star === Infinity ? '∞' : t2Star.toFixed(2)} accent="amber" />
-          <MetricTile label="Echo T₂" value={params.t2.toFixed(1)} accent="violet" />
-          <MetricTile label="π-Pulse Time" value={(Math.PI / params.rabiFreq).toFixed(3)} accent="cyan" />
+          <MetricTile
+            label={mode === 'cpmg' ? `T₂^CPMG (N=${params.cpmgPulses ?? 8})` : 'Echo T₂'}
+            value={
+              mode === 'cpmg'
+                ? activeCpmgT2 === Infinity
+                  ? '∞'
+                  : activeCpmgT2.toFixed(2)
+                : params.t2.toFixed(1)
+            }
+            accent="violet"
+          />
+          <MetricTile
+            label={mode === 'cpmg' ? 'T₂^N1 (Hahn)' : 'π-Pulse Time'}
+            value={
+              mode === 'cpmg'
+                ? cpmgSweep.t2Estimates['1'] === Infinity
+                  ? '∞'
+                  : cpmgSweep.t2Estimates['1'].toFixed(2)
+                : (Math.PI / params.rabiFreq).toFixed(3)
+            }
+            accent="cyan"
+          />
         </div>
 
         <div className="panel-card">
@@ -550,7 +743,7 @@ export const SpinQubitModule: React.FC = () => {
             canvasRef={primaryCanvasRef}
             height={230}
             draw={drawTraceChart}
-            deps={[trace, effectiveIdx, mode]}
+            deps={[trace, effectiveIdx, mode, params.cpmgPulses, params.tauC]}
             ariaLabel="Spin qubit excited state probability evolution"
           />
           <div style={{ marginTop: '0.65rem' }}>
@@ -572,26 +765,46 @@ export const SpinQubitModule: React.FC = () => {
         <div className="charts-grid-2">
           <div className="panel-card">
             <HiDPICanvas
-              height={250}
-              draw={drawRamseyVsHahn}
-              deps={[delaySweep]}
-              ariaLabel="Ramsey decay versus Hahn Spin Echo revival"
+              height={255}
+              draw={drawRamseyVsHahnOrCPMG}
+              deps={[mode, delaySweep, cpmgSweep]}
+              ariaLabel={mode === 'cpmg' ? 'CPMG N-pulse coherence scaling under OU noise' : 'Ramsey decay versus Hahn Spin Echo revival'}
             />
-            <div className="legend-row">
-              <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> Hahn Echo</span>
-              <span className="legend-item"><span className="legend-dot" style={{ background: '#fb7185' }} /> Ramsey (T₂* decay)</span>
-            </div>
+            {mode === 'cpmg' ? (
+              <div className="legend-row">
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> N=16</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#38bdf8' }} /> N=8</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#a78bfa' }} /> N=4</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fbbf24' }} /> N=2</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fb923c' }} /> N=1</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fb7185' }} /> Ramsey</span>
+              </div>
+            ) : (
+              <div className="legend-row">
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#34d399' }} /> Hahn Echo</span>
+                <span className="legend-item"><span className="legend-dot" style={{ background: '#fb7185' }} /> Ramsey (T₂* decay)</span>
+              </div>
+            )}
           </div>
 
           <div className="panel-card">
             <HiDPICanvas
-              height={250}
+              height={255}
               draw={drawChevronMap}
               deps={[chevronMap, params.rabiDuration]}
               ariaLabel="2D Rabi Chevron detuning map"
             />
           </div>
         </div>
+
+        <TheoryCard
+          subtitle="Pulsed ESR & CPMG"
+          equations={THEORY_EQUATIONS}
+          notes={[
+            'Switch to CPMG mode to see N ∈ {1, 2, 4, 8, 16} π_Y pulses suppress Ornstein-Uhlenbeck phase noise δ(t) with correlation time τ_c, extending coherence time T₂^CPMG monotonically with N.',
+            'Raising Ω_R shortens π-pulses relative to τ so finite-pulse T₂ losses remain minimal.',
+          ]}
+        />
       </div>
     </div>
   );

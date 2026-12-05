@@ -47,4 +47,27 @@ describe('Topological Materials (SSH & QWZ)', () => {
     expect(trivialHigh.chernNumber).toBe(0);
     expect(trivialLow.chernNumber).toBe(0);
   });
+
+  it('preserves E ~ 0 SSH topological edge states under mild chiral hopping disorder delta_t < |w - v|', () => {
+    const v = 0.35;
+    const w = 1.4;
+    const mildDisorder = 0.4; // < |w - v| = 1.05
+
+    const res = solveSSHModel({
+      v,
+      w,
+      numCells: 18,
+      boundary: 'open',
+      disorder: mildDisorder,
+      disorderSeed: 101,
+    });
+
+    const edgeStates = res.states.filter((s) => s.isEdgeState);
+    expect(edgeStates.length).toBe(2);
+    expect(res.zeroModeSplitting).toBeLessThan(0.05);
+    expect(res.bulkGap).toBeGreaterThan(0.5);
+    for (const edge of edgeStates) {
+      expect(Math.abs(edge.energy)).toBeLessThan(0.05);
+    }
+  });
 });

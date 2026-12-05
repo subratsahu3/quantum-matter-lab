@@ -10,12 +10,46 @@ import {
 } from '../../physics/topology';
 import { HiDPICanvas } from '../ui/HiDPICanvas';
 import { MetricTile, SliderControl, TransportBar } from '../ui/ControlPanel';
+import { TheoryCard } from '../ui/TheoryCard';
 import { colorMapDiverging, drawLinePlot } from '../../utils/canvasPlot';
-import { exportCanvasPNG, exportCSVTelemetry, exportJSONTelemetry } from '../../utils/exportUtils';
+import {
+  exportCanvasPNG,
+  exportCSVTelemetry,
+  exportJSONTelemetry,
+  exportMarkdownReport,
+} from '../../utils/exportUtils';
+import { formatMarkdownLabReport, type NotebookRunSnapshot } from '../../utils/notebook';
 
 type TopoModelTab = 'ssh' | 'qwz';
 
-export const TopologyModule: React.FC = () => {
+interface TopologyModuleProps {
+  onSaveSnapshot?: (snapshot: Omit<NotebookRunSnapshot, 'id' | 'timestamp'>) => void;
+}
+
+const THEORY_EQUATIONS = [
+  {
+    label: '1D SSH Tight-Binding Hamiltonian',
+    formula: 'H_SSH = Σ_n (v_n c†_{nA} c_{nB} + w_n c†_{nB} c_{n+1,A} + h.c.)',
+    description: 'Bipartite dimerized chain with chiral symmetry Γ H Γ = -H (Γ = σ_z ⊗ I_N).',
+  },
+  {
+    label: 'Bulk Winding Number & Disorder Protection',
+    formula: 'd(k) = (v + w cos k, w sin k),   ν = (1/2π) ∮ dθ(k) ∈ {0, 1}',
+    description: 'Chiral-preserving hopping disorder (v_n = v + δv_n, w_n = w + δw_n) scatters bulk states while pinning E ≈ 0 edge modes until δt ~ |w - v| closes the bulk gap.',
+  },
+  {
+    label: '2D QWZ Chern Insulator',
+    formula: 'H_QWZ(k) = sin(k_x)σ_x + sin(k_y)σ_y + (m + cos k_x + cos k_y)σ_z',
+    description: 'Topological phases C = +1 (-2 < m < 0) and C = -1 (0 < m < 2); trivial C = 0 for |m| > 2.',
+  },
+  {
+    label: 'Fukui-Hatsugai-Suzuki Plaquette Chern',
+    formula: 'C = (1/2πi) Σ_k ln [U_x(k) U_y(k+x̂) U_x*(k+ŷ) U_y*(k)]',
+    description: 'Gauge-invariant lattice flux discretization yielding exact integer Chern numbers on coarse Brillouin zone grids.',
+  },
+];
+
+export const TopologyModule: React.FC<TopologyModuleProps> = ({ onSaveSnapshot }) => {
   const [modelTab, setModelTab] = useState<TopoModelTab>('ssh');
   const [sshParams, setSshParams] = useState<SSHParams>(DEFAULT_SSH_PARAMS);
   const [qwzParams, setQwzParams] = useState<QWZParams>(DEFAULT_QWZ_PARAMS);
@@ -458,6 +492,14 @@ export const TopologyModule: React.FC = () => {
                 onChange={(numCells) => setSshParams((p) => ({ ...p, numCells }))}
               />
               <SliderControl
+                label="Hopping Disorder δt"
+                value={sshParams.disorder ?? 0}
+                min={0}
+                max={1.6}
+                step={0.05}
+                onChange={(disorder) => setSshParams((p) => ({ ...p, disorder }))}
+              />
+              <SliderControl
                 label="Inspect Eigenstate n"
                 value={activeStateIndex}
                 min={0}
@@ -472,7 +514,7 @@ export const TopologyModule: React.FC = () => {
                   type="button"
                   className="preset-chip"
                   onClick={() => {
-                    setSshParams({ v: 0.35, w: 1.35, numCells: 16, boundary: 'open' });
+                    setSshParams({ v: 0.35, w: 1.35, numCells: 16, boundary: 'open', disorder: 0, disorderSeed: 42 });
                     setSelectedStateIdx(15);
                   }}
                 >
@@ -481,9 +523,19 @@ export const TopologyModule: React.FC = () => {
                 <button
                   type="button"
                   className="preset-chip"
-                  onClick={() => setSshParams({ v: 1.35, w: 0.35, numCells: 16, boundary: 'open' })}
+                  onClick={() => setSshParams({ v: 1.35, w: 0.35, numCells: 16, boundary: 'open', disorder: 0, disorderSeed: 42 })}
                 >
                   Trivial (|v| &gt; |w|)
+                </button>
+                <button
+                  type="button"
+                  className="preset-chip"
+                  onClick={() => {
+                    setSshParams({ v: 0.35, w: 1.35, numCells: 16, boundary: 'open', disorder: 0.45, disorderSeed: (sshParams.disorderSeed ?? 42) + 1 });
+                    setSelectedStateIdx(15);
+                  }}
+                >
+                  Disorder Test (δt=0.45)
                 </button>
               </div>
 
@@ -563,6 +615,49 @@ export const TopologyModule: React.FC = () => {
               setQwzParams(DEFAULT_QWZ_PARAMS);
             }
           }}
+          onSnapshot={
+            onSaveSnapshot
+              ? () => {
+                  const snap: Omit<NotebookRunSnapshot, 'id' | 'timestamp'> =
+                    modelTab === 'ssh'
+                      ? {
+                          moduleId: 'topology',
+                          moduleName: 'Topological Materials (SSH)',
+                          title: `SSH (v=${sshParams.v.toFixed(2)}, w=${sshParams.w.toFixed(2)}, δt=${(sshParams.disorder ?? 0).toFixed(2)})`,
+                          parameters: {
+                            model: 'SSH',
+                            v: sshParams.v,
+                            w: sshParams.w,
+                            numCells: sshParams.numCells,
+                            boundary: sshParams.boundary,
+                            disorder: sshParams.disorder ?? 0,
+                          },
+                          kpis: {
+                            windingNumber: sshResult.windingNumber,
+                            bulkGap: sshResult.bulkGap,
+                            edgeStatesCount: sshResult.states.filter((s) => s.isEdgeState).length,
+                            zeroModeSplitting: sshResult.zeroModeSplitting,
+                          },
+                        }
+                      : {
+                          moduleId: 'topology',
+                          moduleName: 'Topological Materials (QWZ)',
+                          title: `QWZ Chern (m=${qwzParams.mass.toFixed(2)})`,
+                          parameters: {
+                            model: 'QWZ',
+                            mass: qwzParams.mass,
+                            gridSize: qwzParams.gridSize,
+                          },
+                          kpis: {
+                            chernNumber: qwzResult.chernNumber,
+                            rawChernSum: qwzResult.rawChernSum,
+                            bandGap: qwzResult.bandGap,
+                          },
+                        };
+                  onSaveSnapshot(snap);
+                }
+              : undefined
+          }
           onExportCSV={() => {
             if (modelTab === 'ssh') {
               exportCSVTelemetry(
@@ -601,6 +696,38 @@ export const TopologyModule: React.FC = () => {
                   }
             )
           }
+          onExportMarkdown={() => {
+            const snap: NotebookRunSnapshot =
+              modelTab === 'ssh'
+                ? {
+                    id: 'current',
+                    timestamp: new Date().toISOString(),
+                    moduleId: 'topology',
+                    moduleName: 'Topological Materials (SSH)',
+                    title: `SSH Chain (v=${sshParams.v.toFixed(2)}, w=${sshParams.w.toFixed(2)})`,
+                    parameters: { ...sshParams },
+                    kpis: {
+                      windingNumber: sshResult.windingNumber,
+                      bulkGap: sshResult.bulkGap,
+                      edgeStates: sshResult.states.filter((s) => s.isEdgeState).length,
+                      zeroModeSplitting: sshResult.zeroModeSplitting,
+                    },
+                  }
+                : {
+                    id: 'current',
+                    timestamp: new Date().toISOString(),
+                    moduleId: 'topology',
+                    moduleName: 'Topological Materials (QWZ)',
+                    title: `QWZ Chern (m=${qwzParams.mass.toFixed(2)})`,
+                    parameters: { ...qwzParams },
+                    kpis: {
+                      chernNumber: qwzResult.chernNumber,
+                      rawChernSum: qwzResult.rawChernSum,
+                      bandGap: qwzResult.bandGap,
+                    },
+                  };
+            exportMarkdownReport(`topology-${modelTab}-report.md`, formatMarkdownLabReport([snap]));
+          }}
           onExportPNG={() =>
             exportCanvasPNG(
               primaryCanvasRef.current,
@@ -628,11 +755,16 @@ export const TopologyModule: React.FC = () => {
                 }
                 accent="amber"
               />
-              <MetricTile label="Bulk Band Gap" value={sshResult.bandGap.toFixed(3)} accent="cyan" />
+              <MetricTile label="Bulk Band Gap" value={sshResult.bulkGap.toFixed(3)} accent="cyan" />
               <MetricTile
                 label="Edge States (E≈0)"
                 value={String(sshResult.states.filter((s) => s.isEdgeState).length)}
                 accent="violet"
+              />
+              <MetricTile
+                label="Zero-Mode ΔE"
+                value={sshResult.zeroModeSplitting.toExponential(2)}
+                accent="amber"
               />
               <MetricTile
                 label="Selected E_n"
@@ -716,6 +848,15 @@ export const TopologyModule: React.FC = () => {
             </div>
           </>
         )}
+
+        <TheoryCard
+          subtitle="SSH Disorder & QWZ Chern"
+          equations={THEORY_EQUATIONS}
+          notes={[
+            'Try raising Hopping Disorder δt in the topological phase (v=0.35, w=1.35): bulk eigenstates scatter across energy, yet the two E ≈ 0 edge modes remain pinned until δt exceeds |w - v|.',
+            'Click directly on any dot in the SSH Energy Spectrum to inspect its real-space probability density |ψ_n(x)|².',
+          ]}
+        />
       </div>
     </div>
   );

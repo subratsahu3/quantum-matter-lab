@@ -11,6 +11,10 @@ export interface SSHParams {
   numCells: number;
   /** Boundary condition */
   boundary: BoundaryCondition;
+  /** Chiral-preserving hopping disorder amplitude delta_t (uniform in [-delta_t, +delta_t]) */
+  disorder?: number;
+  /** Deterministic PRNG seed for hopping disorder */
+  disorderSeed?: number;
 }
 
 export interface SSHEigenstate {
@@ -29,12 +33,14 @@ export interface DVectorPoint {
 }
 
 export interface SSHResult {
-  params: SSHParams;
+  params: Required<SSHParams>;
   energies: number[];
   states: SSHEigenstate[];
   windingNumber: number;
   isCritical: boolean;
   bandGap: number;
+  bulkGap: number;
+  zeroModeSplitting: number;
   dLoop: DVectorPoint[];
 }
 
@@ -61,11 +67,13 @@ export interface QWZResult {
   kAxis: number[];
 }
 
-export const DEFAULT_SSH_PARAMS: SSHParams = {
+export const DEFAULT_SSH_PARAMS: Required<SSHParams> = {
   v: 0.45,
   w: 1.25,
   numCells: 16,
   boundary: 'open',
+  disorder: 0,
+  disorderSeed: 42,
 };
 
 export const DEFAULT_QWZ_PARAMS: QWZParams = {
@@ -73,12 +81,24 @@ export const DEFAULT_QWZ_PARAMS: QWZParams = {
   gridSize: 32,
 };
 
-export function sanitizeSSHParams(params: SSHParams): SSHParams {
+export function sanitizeSSHParams(params: SSHParams): Required<SSHParams> {
   return {
     v: clampFinite(params.v, -4, 4, 0.45),
     w: clampFinite(params.w, -4, 4, 1.25),
     numCells: Math.max(4, Math.min(40, Math.round(params.numCells || 16))),
     boundary: params.boundary === 'periodic' ? 'periodic' : 'open',
+    disorder: clampFinite(params.disorder ?? 0, 0, 3.0, 0),
+    disorderSeed: Math.max(1, Math.round(Math.abs(params.disorderSeed ?? 42))),
+  };
+}
+
+function createTopologyRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
@@ -173,31 +193,36 @@ export function solveSymmetricJacobi(
  */
 export function solveSSHModel(rawParams: SSHParams): SSHResult {
   const params = sanitizeSSHParams(rawParams);
-  const { v, w, numCells, boundary } = params;
+  const { v, w, numCells, boundary, disorder, disorderSeed } = params;
   const dim = 2 * numCells;
   const h = new Float64Array(dim * dim);
+  const rng = createTopologyRng(disorderSeed);
 
   for (let cell = 0; cell < numCells; cell++) {
     const aIdx = 2 * cell;
     const bIdx = 2 * cell + 1;
-    // Intracell hopping v
-    h[aIdx * dim + bIdx] = v;
-    h[bIdx * dim + aIdx] = v;
+    // Intracell hopping v + delta_v (preserves chiral symmetry)
+    const dv = disorder > 0 ? disorder * (2 * rng() - 1) : 0;
+    const vEff = v + dv;
+    h[aIdx * dim + bIdx] = vEff;
+    h[bIdx * dim + aIdx] = vEff;
 
-    // Intercell hopping w
+    // Intercell hopping w + delta_w (preserves chiral symmetry)
+    const dw = disorder > 0 ? disorder * (2 * rng() - 1) : 0;
+    const wEff = w + dw;
     if (cell < numCells - 1) {
       const nextA = 2 * (cell + 1);
-      h[bIdx * dim + nextA] = w;
-      h[nextA * dim + bIdx] = w;
+      h[bIdx * dim + nextA] = wEff;
+      h[nextA * dim + bIdx] = wEff;
     } else if (boundary === 'periodic') {
-      h[bIdx * dim + 0] = w;
-      h[0 * dim + bIdx] = w;
+      h[bIdx * dim + 0] = wEff;
+      h[0 * dim + bIdx] = wEff;
     }
   }
 
   const { eigenvalues, eigenvectors } = solveSymmetricJacobi(h, dim);
 
-  // Build bulk d(k) loop and exact winding number
+  // Build bulk d(k) loop and exact winding number (clean reference)
   const nK = 240;
   const dLoop: DVectorPoint[] = [];
   let totalAngle = 0;
@@ -223,12 +248,21 @@ export function solveSSHModel(rawParams: SSHParams): SSHResult {
   const isCritical = Math.abs(Math.abs(v) - Math.abs(w)) < 1e-4;
   const rawWinding = Math.abs(totalAngle / (2 * Math.PI));
   const windingNumber = isCritical ? 0 : Math.round(rawWinding);
-  const bandGap = 2 * Math.abs(Math.abs(v) - Math.abs(w));
+  const cleanBandGap = 2 * Math.abs(Math.abs(v) - Math.abs(w));
 
+  const isTopoOBC = boundary === 'open' && Math.abs(v) < Math.abs(w) && numCells >= 2;
+  const bulkGap = isTopoOBC
+    ? Math.max(0, eigenvalues[numCells + 1] - eigenvalues[numCells - 2])
+    : Math.max(0, eigenvalues[numCells] - eigenvalues[numCells - 1]);
+  const bandGap = disorder > 0 ? bulkGap : cleanBandGap;
+  const zeroModeSplitting = isTopoOBC
+    ? Math.abs(eigenvalues[numCells] - eigenvalues[numCells - 1])
+    : 0;
+
+  const edgeSpan = Math.min(6, Math.floor(dim / 4));
   const states: SSHEigenstate[] = eigenvalues.map((energy, col) => {
     const probDensity = new Array<number>(dim);
     let edgeWeight = 0;
-    const edgeSpan = Math.min(4, Math.floor(dim / 4));
     for (let row = 0; row < dim; row++) {
       const amp = eigenvectors[row * dim + col];
       const p = amp * amp;
@@ -238,10 +272,9 @@ export function solveSSHModel(rawParams: SSHParams): SSHResult {
       }
     }
     const isEdgeState =
-      boundary === 'open' &&
-      Math.abs(v) < Math.abs(w) &&
-      Math.abs(energy) < Math.max(0.15, 0.25 * bandGap) &&
-      edgeWeight > 0.65;
+      isTopoOBC &&
+      Math.abs(energy) < Math.max(0.08, 0.2 * Math.max(cleanBandGap, bulkGap)) &&
+      edgeWeight > 0.6;
 
     return {
       index: col,
@@ -258,6 +291,8 @@ export function solveSSHModel(rawParams: SSHParams): SSHResult {
     windingNumber,
     isCritical,
     bandGap,
+    bulkGap,
+    zeroModeSplitting,
     dLoop,
   };
 }

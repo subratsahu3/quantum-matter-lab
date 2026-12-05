@@ -4,7 +4,9 @@ import {
   computeRabiChevronMap,
   computeT2Star,
   DEFAULT_SPIN_PARAMS,
+  simulateCPMGDelaySweep,
   simulatePulseSequence,
+  simulatePulseSequenceWithOUNoise,
   simulateRamseyVsHahnSweep,
 } from './spinQubit';
 
@@ -62,5 +64,31 @@ describe('Spin Qubit ESR/NMR Simulator', () => {
       expect(chevron.values[i]).toBeGreaterThanOrEqual(0);
       expect(chevron.values[i]).toBeLessThanOrEqual(1);
     }
+  });
+
+  it('shows CPMG N=8 coherence exceeding N=1 Hahn echo under correlated Ornstein-Uhlenbeck noise', () => {
+    const params = {
+      ...DEFAULT_SPIN_PARAMS,
+      detuning: 0.5,
+      rabiFreq: 10.0,
+      sigmaDetuning: 1.2,
+      tauC: 4.0,
+      t2: 40.0,
+      cpmgPulses: 8,
+    };
+
+    const cpmgSeq = buildPulseSequence('cpmg', params);
+    const piPulses = cpmgSeq.filter((s) => s.type === 'pulse' && s.label.includes('π (Y)'));
+    expect(piPulses.length).toBe(8);
+
+    const liveTrace = simulatePulseSequenceWithOUNoise(cpmgSeq, params, 30, 32);
+    expect(liveTrace.length).toBeGreaterThan(10);
+    expect(Number.isFinite(liveTrace[liveTrace.length - 1].coherence)).toBe(true);
+
+    const sweep = simulateCPMGDelaySweep(params, 10.0, 26, 64);
+    const midPt = sweep.points.find((p) => p.tau >= 5.0)!;
+    expect(midPt.n8Coherence).toBeGreaterThan(midPt.n1Coherence + 0.08);
+    expect(midPt.n16Coherence).toBeGreaterThanOrEqual(midPt.n8Coherence - 0.01);
+    expect(sweep.t2Estimates['8']).toBeGreaterThan(sweep.t2Estimates['1']);
   });
 });

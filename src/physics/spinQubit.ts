@@ -1,6 +1,8 @@
 import { clampFinite, finiteOr } from './mathUtils';
 
-export type SpinExperimentMode = 'rabi' | 'ramsey' | 'hahn' | 'custom';
+export type SpinExperimentMode = 'rabi' | 'ramsey' | 'hahn' | 'cpmg' | 'custom';
+
+export type CpmgPulseCount = 1 | 2 | 4 | 8 | 16;
 
 export interface PulseSegment {
   id: string;
@@ -19,16 +21,20 @@ export interface SpinQubitParams {
   detuning: number;
   /** Base Rabi frequency Ω_R */
   rabiFreq: number;
-  /** Quasi-static inhomogeneous broadening std dev σ_Δ (gives T2* = sqrt(2)/σ_Δ) */
+  /** Quasi-static / OU phase noise rms amplitude σ_Δ (gives T2* = sqrt(2)/σ_Δ) */
   sigmaDetuning: number;
   /** Homogeneous irreversible coherence time T2 */
   t2: number;
-  /** Total free-evolution delay τ used in Ramsey and Hahn Echo sequences */
+  /** Total free-evolution delay τ used in Ramsey, Hahn Echo, and CPMG sequences */
   tau: number;
   /** Total simulation window for Rabi mode */
   rabiDuration: number;
-  /** Number of points in quasi-static ensemble integration */
+  /** Number of points in ensemble integration */
   ensembleSize: number;
+  /** Number of CPMG pi-pulses N in {1, 2, 4, 8, 16} */
+  cpmgPulses?: number;
+  /** Ornstein-Uhlenbeck phase noise correlation time τ_c (Infinity = quasi-static) */
+  tauC?: number;
 }
 
 export interface SpinTimePoint {
@@ -58,6 +64,21 @@ export interface ChevronMapData {
   values: Float64Array;
 }
 
+export interface CpmgSweepPoint {
+  tau: number;
+  ramseyCoherence: number;
+  n1Coherence: number;
+  n2Coherence: number;
+  n4Coherence: number;
+  n8Coherence: number;
+  n16Coherence: number;
+}
+
+export interface CpmgScalingResult {
+  points: CpmgSweepPoint[];
+  t2Estimates: Record<'ramsey' | '1' | '2' | '4' | '8' | '16', number>;
+}
+
 export const DEFAULT_SPIN_PARAMS: SpinQubitParams = {
   detuning: 1.5,
   rabiFreq: 4.0,
@@ -66,9 +87,26 @@ export const DEFAULT_SPIN_PARAMS: SpinQubitParams = {
   tau: 3.5,
   rabiDuration: 4.0,
   ensembleSize: 41,
+  cpmgPulses: 8,
+  tauC: 3.5,
 };
 
-export function sanitizeSpinParams(params: SpinQubitParams): SpinQubitParams {
+function sanitizeCpmgCount(n: number | undefined): CpmgPulseCount {
+  const valid: CpmgPulseCount[] = [1, 2, 4, 8, 16];
+  const val = finiteOr(n ?? 8, 8);
+  let best: CpmgPulseCount = 8;
+  let bestDiff = Infinity;
+  for (const c of valid) {
+    const d = Math.abs(c - val);
+    if (d < bestDiff) {
+      bestDiff = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
+export function sanitizeSpinParams(params: SpinQubitParams): Required<SpinQubitParams> {
   return {
     detuning: clampFinite(params.detuning, -20, 20, 1.5),
     rabiFreq: clampFinite(params.rabiFreq, 0.2, 20, 4.0),
@@ -77,6 +115,8 @@ export function sanitizeSpinParams(params: SpinQubitParams): SpinQubitParams {
     tau: clampFinite(params.tau, 0, 20, 3.5),
     rabiDuration: clampFinite(params.rabiDuration, 0.2, 20, 4.0),
     ensembleSize: Math.max(5, Math.min(101, Math.round(finiteOr(params.ensembleSize, 41)))),
+    cpmgPulses: sanitizeCpmgCount(params.cpmgPulses),
+    tauC: params.tauC === Infinity ? Infinity : clampFinite(params.tauC ?? 3.5, 0.1, 1e6, 3.5),
   };
 }
 
@@ -183,6 +223,57 @@ export function buildPulseSequence(
           amplitudeScale: 1,
         },
       ];
+    case 'cpmg': {
+      const nPulses = p.cpmgPulses;
+      const halfBlock = p.tau / (2 * nPulses);
+      const segments: PulseSegment[] = [
+        {
+          id: 'cpmg-init',
+          label: 'π/2 (X)',
+          type: 'pulse',
+          duration: piHalfDur,
+          phaseDeg: 0,
+          amplitudeScale: 1,
+        },
+      ];
+      for (let k = 0; k < nPulses; k++) {
+        segments.push(
+          {
+            id: `cpmg-d1-${k}`,
+            label: `τ/${2 * nPulses}`,
+            type: 'delay',
+            duration: halfBlock,
+            phaseDeg: 0,
+            amplitudeScale: 0,
+          },
+          {
+            id: `cpmg-pi-${k}`,
+            label: 'π (Y)',
+            type: 'pulse',
+            duration: piDur,
+            phaseDeg: 90,
+            amplitudeScale: 1,
+          },
+          {
+            id: `cpmg-d2-${k}`,
+            label: `τ/${2 * nPulses}`,
+            type: 'delay',
+            duration: halfBlock,
+            phaseDeg: 0,
+            amplitudeScale: 0,
+          }
+        );
+      }
+      segments.push({
+        id: 'cpmg-read',
+        label: 'π/2 (X)',
+        type: 'pulse',
+        duration: piHalfDur,
+        phaseDeg: 0,
+        amplitudeScale: 1,
+      });
+      return segments;
+    }
     case 'custom':
       if (customSegments && customSegments.length > 0) {
         return customSegments.map((seg, idx) => ({
@@ -526,4 +617,260 @@ export function computeRabiChevronMap(
   }
 
   return { times, detunings, values };
+}
+
+/**
+ * Deterministic seeded PRNG (Mulberry32) for reproducible Ornstein-Uhlenbeck noise trajectories.
+ */
+function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function sampleStandardNormal(rng: () => number): number {
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+/**
+ * Simulate a pulse sequence under time-correlated Ornstein-Uhlenbeck (OU) phase noise:
+ * d delta(t) = -(delta / tau_c) dt + sigma_Delta * sqrt(2 / tau_c) dW_t.
+ */
+export function simulatePulseSequenceWithOUNoise(
+  sequence: PulseSegment[],
+  rawParams: SpinQubitParams,
+  samplesPerUnitTime = 35,
+  numTrajectories = 48,
+  seed = 202605
+): SpinTimePoint[] {
+  const params = sanitizeSpinParams(rawParams);
+  const m = Math.max(8, Math.min(128, Math.round(numTrajectories)));
+  const rng = createSeededRng(seed);
+
+  const states: BlochState[] = Array.from({ length: m }, () => ({ rx: 0, ry: 0, rz: 1 }));
+  const deltas = new Float64Array(m);
+  for (let j = 0; j < m; j++) {
+    deltas[j] = params.sigmaDetuning * sampleStandardNormal(rng);
+  }
+
+  const points: SpinTimePoint[] = [
+    {
+      t: 0,
+      p1: 0,
+      p0: 1,
+      coherence: 0,
+      rx: 0,
+      ry: 0,
+      rz: 1,
+      driveX: 0,
+      driveY: 0,
+    },
+  ];
+
+  let currentTime = 0;
+
+  for (const seg of sequence) {
+    const duration = clampFinite(seg.duration, 0, 50, 0);
+    if (duration <= 1e-9) continue;
+
+    const phaseRad = (finiteOr(seg.phaseDeg, 0) * Math.PI) / 180;
+    const amp = seg.type === 'delay' ? 0 : params.rabiFreq * clampFinite(seg.amplitudeScale, 0, 5, 1);
+    const wx = amp * Math.cos(phaseRad);
+    const wy = amp * Math.sin(phaseRad);
+
+    const nSteps = Math.max(2, Math.min(300, Math.ceil(duration * samplesPerUnitTime)));
+    const dt = duration / nSteps;
+
+    const muOU =
+      params.tauC === Infinity || params.tauC <= 0
+        ? 1
+        : Math.exp(-dt / params.tauC);
+    const innovStd = params.sigmaDetuning * Math.sqrt(Math.max(0, 1 - muOU * muOU));
+
+    for (let s = 0; s < nSteps; s++) {
+      currentTime += dt;
+      let avgRx = 0;
+      let avgRy = 0;
+      let avgRz = 0;
+
+      for (let j = 0; j < m; j++) {
+        if (muOU < 1) {
+          deltas[j] = muOU * deltas[j] + innovStd * sampleStandardNormal(rng);
+        }
+        const wz = params.detuning + deltas[j];
+        const next = advanceBlochStep(states[j], wx, wy, wz, params.t2, dt);
+        states[j] = next;
+        avgRx += next.rx;
+        avgRy += next.ry;
+        avgRz += next.rz;
+      }
+
+      avgRx /= m;
+      avgRy /= m;
+      avgRz /= m;
+
+      const p1 = clampFinite(0.5 * (1 - avgRz), 0, 1, 0);
+      const coherence = clampFinite(0.5 * Math.hypot(avgRx, avgRy), 0, 0.5, 0);
+
+      points.push({
+        t: currentTime,
+        p1,
+        p0: 1 - p1,
+        coherence,
+        rx: avgRx,
+        ry: avgRy,
+        rz: avgRz,
+        driveX: wx,
+        driveY: wy,
+      });
+    }
+  }
+
+  return points;
+}
+
+function estimateT2FromCurve(taus: number[], coherences: number[]): number {
+  const target = Math.exp(-1);
+  for (let i = 1; i < taus.length; i++) {
+    if (coherences[i] <= target && coherences[i - 1] > target) {
+      const denom = coherences[i - 1] - coherences[i];
+      if (denom > 1e-12) {
+        const frac = (coherences[i - 1] - target) / denom;
+        return taus[i - 1] + frac * (taus[i] - taus[i - 1]);
+      }
+      return taus[i];
+    }
+  }
+  // Extrapolate from final decay value if coherence stays above 1/e over sweep window
+  const lastTau = taus[taus.length - 1];
+  const lastCoh = Math.max(1e-6, Math.min(0.9999, coherences[coherences.length - 1]));
+  if (lastCoh >= 0.999) return Infinity;
+  return clampFinite(lastTau / -Math.log(lastCoh), 0.1, 999, lastTau);
+}
+
+/**
+ * Evaluate CPMG N in {1, 2, 4, 8, 16} + Ramsey (N=0) coherence decay curves
+ * under time-correlated Ornstein-Uhlenbeck phase noise (correlation time tau_c).
+ */
+export function simulateCPMGDelaySweep(
+  rawParams: SpinQubitParams,
+  maxTau = 12.0,
+  numPoints = 36,
+  numTrajectories = 64,
+  seed = 7741
+): CpmgScalingResult {
+  const params = sanitizeSpinParams(rawParams);
+  const safeMaxTau = clampFinite(maxTau, 1, 40, 12.0);
+  const nPts = Math.max(10, Math.min(80, Math.round(numPoints)));
+  const m = Math.max(16, Math.min(128, Math.round(numTrajectories)));
+
+  // Pre-generate deterministic OU noise trajectories on a fine grid [0, safeMaxTau]
+  const nGrid = 240;
+  const dt = safeMaxTau / nGrid;
+  const muOU =
+    params.tauC === Infinity || params.tauC <= 0 ? 1 : Math.exp(-dt / params.tauC);
+  const innovStd = params.sigmaDetuning * Math.sqrt(Math.max(0, 1 - muOU * muOU));
+
+  const rng = createSeededRng(seed);
+  // trajectories[j * (nGrid + 1) + step]
+  const stride = nGrid + 1;
+  const traj = new Float64Array(m * stride);
+  for (let j = 0; j < m; j++) {
+    let val = params.sigmaDetuning * sampleStandardNormal(rng);
+    traj[j * stride] = val;
+    for (let s = 1; s <= nGrid; s++) {
+      if (muOU < 1) {
+        val = muOU * val + innovStd * sampleStandardNormal(rng);
+      }
+      traj[j * stride + s] = val;
+    }
+  }
+
+  const evalCoherenceAt = (tau: number, nPulses: number): number => {
+    if (tau <= 1e-9) return 1.0;
+    const stepsForTau = Math.max(2, Math.min(nGrid, Math.round((tau / safeMaxTau) * nGrid)));
+    const stepDt = tau / stepsForTau;
+    const t2Damp = params.t2 === Infinity || params.t2 <= 0 ? 1 : Math.exp(-tau / params.t2);
+
+    let sumCos = 0;
+    let sumSin = 0;
+
+    for (let j = 0; j < m; j++) {
+      let phase = 0;
+      const base = j * stride;
+      for (let s = 0; s < stepsForTau; s++) {
+        const tMid = (s + 0.5) * stepDt;
+        // CPMG filter function sign: flips at t_k = (k + 0.5) * tau / nPulses
+        let sign = 1;
+        if (nPulses > 0) {
+          const u = (tMid / tau) * nPulses;
+          const flips = Math.floor(u + 0.5);
+          sign = flips % 2 === 0 ? 1 : -1;
+        }
+        const gridIdx = Math.min(nGrid, Math.round((tMid / safeMaxTau) * nGrid));
+        const omega = (nPulses === 0 ? params.detuning : 0) + traj[base + gridIdx];
+        phase += sign * omega * stepDt;
+      }
+      sumCos += Math.cos(phase);
+      sumSin += Math.sin(phase);
+    }
+
+    const avgMag = Math.hypot(sumCos / m, sumSin / m);
+    return clampFinite(avgMag * t2Damp, 0, 1, 0);
+  };
+
+  const points: CpmgSweepPoint[] = [];
+  const taus: number[] = [];
+  const ramseyArr: number[] = [];
+  const n1Arr: number[] = [];
+  const n2Arr: number[] = [];
+  const n4Arr: number[] = [];
+  const n8Arr: number[] = [];
+  const n16Arr: number[] = [];
+
+  for (let i = 0; i < nPts; i++) {
+    const tau = (i / (nPts - 1)) * safeMaxTau;
+    const ramseyCoherence = evalCoherenceAt(tau, 0);
+    const n1Coherence = evalCoherenceAt(tau, 1);
+    const n2Coherence = evalCoherenceAt(tau, 2);
+    const n4Coherence = evalCoherenceAt(tau, 4);
+    const n8Coherence = evalCoherenceAt(tau, 8);
+    const n16Coherence = evalCoherenceAt(tau, 16);
+
+    taus.push(tau);
+    ramseyArr.push(ramseyCoherence);
+    n1Arr.push(n1Coherence);
+    n2Arr.push(n2Coherence);
+    n4Arr.push(n4Coherence);
+    n8Arr.push(n8Coherence);
+    n16Arr.push(n16Coherence);
+
+    points.push({
+      tau,
+      ramseyCoherence,
+      n1Coherence,
+      n2Coherence,
+      n4Coherence,
+      n8Coherence,
+      n16Coherence,
+    });
+  }
+
+  return {
+    points,
+    t2Estimates: {
+      ramsey: estimateT2FromCurve(taus, ramseyArr),
+      '1': estimateT2FromCurve(taus, n1Arr),
+      '2': estimateT2FromCurve(taus, n2Arr),
+      '4': estimateT2FromCurve(taus, n4Arr),
+      '8': estimateT2FromCurve(taus, n8Arr),
+      '16': estimateT2FromCurve(taus, n16Arr),
+    },
+  };
 }

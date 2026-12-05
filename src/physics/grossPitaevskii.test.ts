@@ -75,5 +75,29 @@ describe('1D Gross-Pitaevskii Split-Step Fourier Solver', () => {
     expect(diag.norm).toBeCloseTo(1, 10);
     // In Thomas-Fermi regime (large g), GPE chemical potential closely tracks mu_TF
     expect(Math.abs(diag.chemicalPotential - tf!.muTF)).toBeLessThan(0.35);
+    // Bogoliubov sound speed & healing length are finite and positive for repulsive g > 0
+    expect(diag.soundSpeed).toBeGreaterThan(0);
+    expect(Number.isFinite(diag.healingLength)).toBe(true);
+    expect(diag.healingLength).toBeGreaterThan(0);
+  });
+
+  it('initializes double-slit matter-wave interference and preserves norm during diffraction', () => {
+    const params = {
+      ...DEFAULT_GPE_PARAMS,
+      mode: 'realTime' as const,
+      scenario: 'doubleSlit' as const,
+      interactionG: 4.0,
+      dt: 0.01,
+    };
+    let state = createInitialGPEState(params);
+    const initDiag = computeGPEDiagnostics(state, params);
+    expect(initDiag.norm).toBeCloseTo(1, 10);
+
+    for (let i = 0; i < 80; i++) {
+      state = stepGPE(state, params);
+    }
+    const afterDiag = computeGPEDiagnostics(state, params);
+    expect(afterDiag.norm).toBeCloseTo(1, 10);
+    expect(Number.isFinite(afterDiag.soundSpeed)).toBe(true);
   });
 });

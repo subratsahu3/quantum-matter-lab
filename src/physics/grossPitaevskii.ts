@@ -2,7 +2,12 @@ import { clampFinite, finiteOr } from './mathUtils';
 
 export type GPETrapType = 'harmonic' | 'doubleWell' | 'opticalLattice';
 export type GPEMode = 'imaginaryTime' | 'realTime';
-export type GPERealTimeScenario = 'quench' | 'darkSoliton' | 'brightSoliton' | 'interference';
+export type GPERealTimeScenario =
+  | 'quench'
+  | 'darkSoliton'
+  | 'brightSoliton'
+  | 'interference'
+  | 'doubleSlit';
 
 export interface GPEParams {
   /** Number of spatial grid points (power of 2, default 256) */
@@ -35,10 +40,12 @@ export interface GPEState {
   potential: Float64Array;
   dx: number;
   t: number;
+  stepCount?: number;
 }
 
 export interface GPEDiagnostics {
   t: number;
+  stepCount: number;
   norm: number;
   kineticEnergy: number;
   potentialEnergy: number;
@@ -47,6 +54,10 @@ export interface GPEDiagnostics {
   chemicalPotential: number;
   peakDensity: number;
   rmsWidth: number;
+  /** Bogoliubov speed of sound c_s = sqrt(g * n_0 / (hbar * m)) in natural units (0 if g <= 0) */
+  soundSpeed: number;
+  /** BEC healing length xi = hbar / sqrt(2 * m * g * n_0) in natural units (Infinity if g <= 0) */
+  healingLength: number;
 }
 
 export const DEFAULT_GPE_PARAMS: GPEParams = {
@@ -251,7 +262,7 @@ export function createInitialGPEState(rawParams: GPEParams): GPEState {
       im[i] = 0;
     }
     normalizeWavefunction(re, im, dx);
-    return { re, im, x, k, potential, dx, t: 0 };
+    return { re, im, x, k, potential, dx, t: 0, stepCount: 0 };
   }
 
   // Real-time dynamics initialization
@@ -309,18 +320,35 @@ export function createInitialGPEState(rawParams: GPEParams): GPEState {
       }
       break;
     }
+    case 'doubleSlit': {
+      // Double-slit matter-wave diffraction: two narrow coherent Gaussian slits at +/- 1.8
+      const slitSep = 1.8;
+      const slitWidth = 0.42;
+      for (let i = 0; i < n; i++) {
+        const xi = x[i];
+        const s1 = Math.exp(-((xi + slitSep) * (xi + slitSep)) / (2 * slitWidth * slitWidth));
+        const s2 = Math.exp(-((xi - slitSep) * (xi - slitSep)) / (2 * slitWidth * slitWidth));
+        re[i] = s1 + s2;
+        im[i] = 0;
+      }
+      break;
+    }
   }
 
   normalizeWavefunction(re, im, dx);
 
-  // If interference scenario in real time, drop barrier so fringes form cleanly in harmonic/flat trap
-  if (params.scenario === 'interference' && params.trapType === 'doubleWell') {
+  // For matter-wave interference/double-slit expansion, use shallow release trap so fringes expand cleanly
+  if (
+    (params.scenario === 'interference' && params.trapType === 'doubleWell') ||
+    params.scenario === 'doubleSlit'
+  ) {
+    const trapScale = params.scenario === 'doubleSlit' ? 0.02 : 0.08;
     for (let i = 0; i < n; i++) {
-      potential[i] = 0.08 * params.omega * params.omega * x[i] * x[i];
+      potential[i] = trapScale * params.omega * params.omega * x[i] * x[i];
     }
   }
 
-  return { re, im, x, k, potential, dx, t: 0 };
+  return { re, im, x, k, potential, dx, t: 0, stepCount: 0 };
 }
 
 /**
@@ -407,6 +435,7 @@ export function stepGPE(state: GPEState, rawParams: GPEParams): GPEState {
     potential: state.potential,
     dx,
     t: state.t + dt,
+    stepCount: (state.stepCount ?? 0) + 1,
   };
 }
 
@@ -449,8 +478,13 @@ export function computeGPEDiagnostics(state: GPEState, rawParams: GPEParams): GP
   const chemicalPotential = (kineticEnergy + potentialEnergy + 2 * interactionEnergy) / safeNorm;
   const rmsWidth = Math.sqrt(Math.max(0, x2Sum / safeNorm));
 
+  const gn0 = g * peakDensity;
+  const soundSpeed = g > 0 && gn0 > 1e-12 ? Math.sqrt(gn0) : 0;
+  const healingLength = g > 0 && gn0 > 1e-12 ? 1 / Math.sqrt(2 * gn0) : Infinity;
+
   return {
     t: finiteOr(state.t, 0),
+    stepCount: finiteOr(state.stepCount ?? 0, 0),
     norm: finiteOr(norm, 1),
     kineticEnergy: finiteOr(kineticEnergy, 0),
     potentialEnergy: finiteOr(potentialEnergy, 0),
@@ -459,6 +493,8 @@ export function computeGPEDiagnostics(state: GPEState, rawParams: GPEParams): GP
     chemicalPotential: finiteOr(chemicalPotential, 0),
     peakDensity: finiteOr(peakDensity, 0),
     rmsWidth: finiteOr(rmsWidth, 0),
+    soundSpeed: finiteOr(soundSpeed, 0),
+    healingLength: healingLength === Infinity ? Infinity : finiteOr(healingLength, Infinity),
   };
 }
 

@@ -6,6 +6,8 @@ import {
   StepForward,
   Download,
   FileJson,
+  FileText,
+  BookmarkPlus,
   Image as ImageIcon,
 } from 'lucide-react';
 
@@ -70,8 +72,10 @@ interface TransportBarProps {
   onToggleRun?: () => void;
   onStep?: () => void;
   onReset: () => void;
+  onSnapshot?: () => void;
   onExportCSV?: () => void;
   onExportJSON?: () => void;
+  onExportMarkdown?: () => void;
   onExportPNG?: () => void;
   showPlayback?: boolean;
 }
@@ -81,8 +85,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onToggleRun,
   onStep,
   onReset,
+  onSnapshot,
   onExportCSV,
   onExportJSON,
+  onExportMarkdown,
   onExportPNG,
   showPlayback = true,
 }) => {
@@ -134,6 +140,17 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       )}
 
       <div className="transport-group">
+        {onSnapshot && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onSnapshot}
+            title="Save current parameters & KPIs to Lab Notebook"
+          >
+            <BookmarkPlus size={14} />
+            Snapshot
+          </button>
+        )}
         {onExportCSV && (
           <button
             type="button"
@@ -154,6 +171,17 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             <FileJson size={14} />
             JSON
+          </button>
+        )}
+        {onExportMarkdown && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={onExportMarkdown}
+            title="Export formatted Markdown Lab Report"
+          >
+            <FileText size={14} />
+            MD
           </button>
         )}
         {onExportPNG && (
