@@ -22,3 +22,11 @@ Thumbs.db
 
 # Coverage
 coverage/
+
+# Security & cache hygiene
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+security-artifacts/
